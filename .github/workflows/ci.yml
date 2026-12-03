@@ -54,6 +54,10 @@ jobs:
         env:
           SERVER_BASE_URL: https://placeholder
 
+  # Signed with cosign, keyless: the certificate names this repository, this workflow and
+  # the ref, through the job's own OIDC token, so there is no signing key to leak. The commit
+  # and the signing time go into the signed payload, so a verifier can tell old from new.
+  # `:<sha>` is pushed and signed first; only then does `:latest` move to that same digest.
   build-push:
     if: github.event_name == 'push'
     needs: [server-tests, app-tests]
@@ -61,6 +65,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v6
 
@@ -77,15 +82,35 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v7
+      - id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: server/Dockerfile
           push: true
           build-args: GIT_SHA=${{ github.sha }}
-          tags: |
-            ghcr.io/branneman/health-server:latest
-            ghcr.io/branneman/health-server:${{ github.sha }}
+          tags: ghcr.io/branneman/health-server:${{ github.sha }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Sign the image, then point latest at it
+        env:
+          IMAGE: ghcr.io/branneman/health-server
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes \
+            -a commit="$GITHUB_SHA" -a signed_at="$(date +%s)" \
+            "$IMAGE@$DIGEST"
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          got=$(docker buildx imagetools inspect "$IMAGE:latest" \
+            --format '{{json .Manifest}}' | jq -r .digest)
+          if [ "$got" != "$DIGEST" ]; then
+            echo "::error::latest names $got, not the signed $DIGEST"
+            exit 1
+          fi
 
   api-tests:
     if: github.event_name == 'push'
